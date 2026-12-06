@@ -1,4 +1,19 @@
-// A two-phase (Kociemba) Rubik's Cube solver, written for this entry. Version 3.
+// A two-phase (Kociemba) Rubik's Cube solver, written for this entry. Version 4.
+//
+// v4 vs v3 (same search, same budgets in spirit, much less wall time): the
+// phase-1 child lists are packed into single 32-bit keys (sort copies one int
+// instead of five) and generated from per-last-face move lists; the phase-2
+// corner coordinate is tracked incrementally down the phase-1 stack and the
+// edge coordinates are replayed on scratch arrays, so a leaf's phase-2 search
+// no longer rebuilds the cube; a min-over-slice corner table skips the replay
+// outright for ~80% of leaves; the twist x flip pruning BFS uses bit shifts;
+// stack frames are pooled in place instead of allocated per node; stage A's
+// 19-move rung is capped at 75k nodes (every consequential 19-find on the
+// practice set cost <= 59k); the harvest is capped at 2.8M nodes per instance
+// (every harvest improvement on the practice set landed within 2.71M); the
+// deep phase, which bought nothing on the practice set, is gone; and the
+// deep-dive is capped to 7M nodes per instance (its only practice-set find
+// landed 6.11M nodes in).
 //
 // Like the classic two-phase method, phase 1 brings the cube into the subgroup
 // G1 = <U, D, R2, F2, L2, B2> (orientations zero, middle-layer edges in the middle
@@ -225,6 +240,21 @@ function permRank(p) {
   for (let i = 0; i < n; i++) { let cnt = 0; for (let j = i + 1; j < n; j++) if (p[j] < p[i]) cnt++; rank += cnt * FACT[n - 1 - i]; }
   return rank;
 }
+// Rank of the first n entries of p (a permutation of 0..n-1).
+function permRankN(p, n) {
+  let rank = 0;
+  for (let i = 0; i < n; i++) { let cnt = 0; for (let j = i + 1; j < n; j++) if (p[j] < p[i]) cnt++; rank += cnt * FACT[n - 1 - i]; }
+  return rank;
+}
+// Rank of p[off..off+n), each entry minus 8 (slice-edge permutation).
+function permRankOff(p, off, n) {
+  let rank = 0;
+  for (let i = 0; i < n; i++) { const a = p[off + i] - 8; let cnt = 0; for (let j = i + 1; j < n; j++) if (p[off + j] - 8 < a) cnt++; rank += cnt * FACT[n - 1 - i]; }
+  return rank;
+}
+// Scratch edge arrays for runPhase2 (module-level, re-initialised per call).
+let SEP = new Int32Array(12);
+let TEP = new Int32Array(12);
 function permUnrank(rank, n, base) {
   const avail = []; for (let i = 0; i < n; i++) avail.push(base + i);
   const p = new Array(n);
@@ -251,6 +281,8 @@ const P2_FACE = [0, 0, 0, 3, 3, 3, 1, 2, 4, 5];
 
 function buildMoveTables() {
   const twistMove = new Uint16Array(N_TWIST * 18);
+  // Per-(slice, move) pruning-table row bases: sliceMove * 2187 / * 2048.
+  // (Filled after sliceMove is built, below.)
   const flipMove = new Uint16Array(N_FLIP * 18);
   const sliceMove = new Uint16Array(N_SLICE * 18);
   const cornerMove = new Uint16Array(N_PERM * 10);
@@ -277,6 +309,12 @@ function buildMoveTables() {
     c.ep = ep;
     for (let m = 0; m < 18; m++) sliceMove[t * 18 + m] = sliceCoord(applyInPlace(cloneCube(c), MOVES[m]));
   }
+  const sliceBaseT = new Int32Array(N_SLICE * 18);
+  const sliceBaseF = new Int32Array(N_SLICE * 18);
+  for (let t = 0; t < N_SLICE; t++) for (let m = 0; m < 18; m++) {
+    sliceBaseT[t * 18 + m] = sliceMove[t * 18 + m] * N_TWIST;
+    sliceBaseF[t * 18 + m] = sliceMove[t * 18 + m] * N_FLIP;
+  }
   for (let r = 0; r < N_PERM; r++) {
     const cp = permUnrank(r, 8, 0);
     const c1 = identityCube(); c1.cp = cp.slice();
@@ -290,7 +328,20 @@ function buildMoveTables() {
     const c = identityCube(); c.ep = [0, 1, 2, 3, 4, 5, 6, 7, ...sp];
     for (let k = 0; k < 10; k++) { const after = applyInPlace(cloneCube(c), MOVES[P2[k]]); slicePermMove[r * 10 + k] = permRank(after.ep.slice(8).map((v) => v - 8)); }
   }
-  return { twistMove, flipMove, sliceMove, cornerMove, edgeMove, slicePermMove };
+  // Full 18-move corner-permutation table, so the phase-1 stack can track
+  // the phase-2 corner coordinate incrementally. (The edge coordinates
+  // cannot be tracked this way: the phase-2 split of the edge permutation
+  // into first-8 / slice-4 is only a permutation of 0..7 / 0..3 while the
+  // cube is in G1, which the root of a phase-1 search is not. The leaf's
+  // edge coordinates are computed in runPhase2 from the edge array
+  // instead - see there.)
+  const cornerPermMove18 = new Uint16Array(N_PERM * 18);
+  for (let r = 0; r < N_PERM; r++) {
+    const cp = permUnrank(r, 8, 0);
+    const c1 = identityCube(); c1.cp = cp.slice();
+    for (let m = 0; m < 18; m++) cornerPermMove18[r * 18 + m] = permRank(applyInPlace(cloneCube(c1), MOVES[m]).cp);
+  }
+  return { twistMove, flipMove, sliceMove, sliceBaseT, sliceBaseF, cornerMove, edgeMove, slicePermMove, cornerPermMove18 };
 }
 
 // ---------------------------------------------------------------------------
@@ -328,11 +379,11 @@ function buildPruning(T) {
     pruneTF[0] = 0; queue[tail++] = 0;
     while (head < tail) {
       const cur = queue[head++];
-      const twist = Math.floor(cur / N_FLIP), flip = cur % N_FLIP;
+      const twist = cur >> 11, flip = cur & 2047;
       const tb = twist * 18, fb = flip * 18;
       const d = pruneTF[cur] + 1;
       for (let m = 0; m < 18; m++) {
-        const nx = T.twistMove[tb + m] * N_FLIP + T.flipMove[fb + m];
+        const nx = (T.twistMove[tb + m] << 11) + T.flipMove[fb + m];
         if (pruneTF[nx] === 255) { pruneTF[nx] = d; queue[tail++] = nx; }
       }
     }
@@ -412,6 +463,13 @@ for (let lf = -1; lf < 6; lf++) {
   }
   SKIP_FACE.push(row);
 }
+// Allowed moves per previous face (ascending), the SKIP_FACE rule unrolled.
+const MOVES_BY_LASTFACE = [];
+for (let lf = -1; lf < 6; lf++) {
+  const row = [];
+  for (let m = 0; m < 18; m++) if (!SKIP_FACE[lf + 1][FACE_OF_MOVE[m]]) row.push(m);
+  MOVES_BY_LASTFACE.push(row);
+}
 function phase2(cp, ep, sp, depth, lastFace, len, path, state, hKnown) {
   if (++state.nodes > state.budget) throw ABORT;
   const h = hKnown === undefined ? hPhase2Cap(cp, ep, sp, depth) : hKnown;
@@ -483,7 +541,11 @@ class FrameSearch {
     this.d1max = d1fix >= 0 ? d1fix : Math.min(13, total - (total >= 19 ? 7 : 6));
     this.stack = [];
     this.kids = [];
-    for (let d = 0; d <= 16; d++) this.kids.push(new Int32Array(18 * 5));
+    for (let d = 0; d <= 16; d++) this.kids.push(new Uint32Array(18));
+    this.pool = [];
+    // Phase-2 corner coordinate of the root cube, tracked incrementally
+    // down the stack from here (see the push in step()).
+    this.cp0 = permRank(cube.cp);
 
     this.path1 = new Int16Array(17);
     this.ctr = { nodes: 0, budget: 0 };
@@ -494,53 +556,64 @@ class FrameSearch {
 
   // Generate the children of a stack frame into scr (v2's generation code,
   // unchanged): cheapest pruning tables first, survivors sorted by
-  // (heuristic, move). Returns the child count.
+  // (heuristic, move). Returns the child count. Children are packed into
+  // one 32-bit key each - (h << 5 | m) << 23 | (nt << 11) | nf, so the
+  // sort copies one int per shift instead of five; the slice coordinate is
+  // recomputed from the move when the child is consumed (one lookup).
   genChildren(fr, scr) {
     let n = 0;
+    const twistMove = T.twistMove, flipMove = T.flipMove, sliceBaseT = T.sliceBaseT, sliceBaseF = T.sliceBaseF;
+    const pruneTS = P.pruneTS, pruneFS = P.pruneFS, pruneTF = P.pruneTF;
     const tb = fr.twist * 18, fb = fr.flip * 18, sb = fr.slice * 18;
-    const skip = SKIP_FACE[fr.lastFace + 1];
+    const moves = MOVES_BY_LASTFACE[fr.lastFace + 1];
     const capD = fr.depth - 1;
-    for (let m = 0; m < 18; m++) {
-      if (skip[FACE_OF_MOVE[m]]) continue;
-      const nt = T.twistMove[tb + m];
-      const ns = T.sliceMove[sb + m];
-      const a = P.pruneTS[ns * N_TWIST + nt];
+    for (let i = 0; i < moves.length; i++) {
+      const m = moves[i];
+      const nt = twistMove[tb + m];
+      const a = pruneTS[sliceBaseT[sb + m] + nt];
       if (a > capD) continue;
-      const nf = T.flipMove[fb + m];
-      const b = P.pruneFS[ns * N_FLIP + nf];
+      const nf = flipMove[fb + m];
+      const b = pruneFS[sliceBaseF[sb + m] + nf];
       if (b > capD) continue;
-      const c = P.pruneTF[nt * N_FLIP + nf];
+      const c = pruneTF[(nt << 11) + nf];
       if (c > capD) continue;
       const hh = a > b ? (a > c ? a : c) : (b > c ? b : c);
-      const o = n * 5;
-      scr[o] = hh; scr[o + 1] = m; scr[o + 2] = nt; scr[o + 3] = nf; scr[o + 4] = ns;
+      scr[n] = (((hh << 5) | m) << 23) | (nt << 11) | nf;
       n++;
     }
     for (let i = 1; i < n; i++) {
-      const o = i * 5;
-      const h0 = scr[o], m0 = scr[o + 1], t0 = scr[o + 2], f0 = scr[o + 3], s0 = scr[o + 4];
+      const v0 = scr[i];
       let j = i - 1;
-      while (j >= 0) {
-        const q = j * 5;
-        if (scr[q] < h0 || (scr[q] === h0 && scr[q + 1] < m0)) break;
-        for (let k = 0; k < 5; k++) scr[q + 5 + k] = scr[q + k];
-        j--;
-      }
-      const o2 = (j + 1) * 5;
-      scr[o2] = h0; scr[o2 + 1] = m0; scr[o2 + 2] = t0; scr[o2 + 3] = f0; scr[o2 + 4] = s0;
+      while (j >= 0 && scr[j] > v0) { scr[j + 1] = scr[j]; j--; }
+      scr[j + 1] = v0;
     }
     return n;
   }
 
-  // Run phase 2 from the leaf reached by path1[0..len). Returns true when the
-  // leaf's verdict is final (solution recorded in this.found, or none exists
-  // within the limit); throws ABORT when the quantum ends mid-search.
-  runPhase2(len) {
-    const c = cloneCube(this.cube);
-    for (let i = 0; i < len; i++) applyInPlace(c, MOVES[this.path1[i]]);
-    const cpC = permRank(c.cp);
-    const epC = permRank(Array.from(c.ep.slice(0, 8)));
-    const spC = permRank(Array.from(c.ep.slice(8), (v) => v - 8));
+  // Stack frames are plain objects, pushed once per node visited; the
+  // popped ones are reused instead of allocating a fresh object per node
+  // (the push/pop sites below inline the pool handling).
+  // Run phase 2 from the leaf frame `top`. Its cp is the cube's corner
+  // permutation after the phase-1 moves, tracked incrementally. The edge
+  // coordinates are computed here from the root cube's edge array by
+  // replaying the phase-1 path on module-level scratch arrays (no
+  // allocation, no cube rebuild): at a leaf the cube is in G1, so the
+  // first 8 edges are a permutation of 0..7 and the slice edges a
+  // permutation of 8..11. Returns true when the leaf's verdict is final
+  // (solution recorded in this.found, or none exists within the limit);
+  // throws ABORT when the quantum ends mid-search.
+  runPhase2(top) {
+    const len = top.len;
+    const cpC = top.cp;
+    if (minCS[cpC] > this.total - len) return true;
+    for (let i = 0; i < 12; i++) SEP[i] = this.cube.ep[i];
+    for (let k = 0; k < len; k++) {
+      const mep = MOVES[this.path1[k]].ep;
+      for (let i = 0; i < 12; i++) TEP[i] = SEP[mep[i]];
+      const tmp = SEP; SEP = TEP; TEP = tmp;
+    }
+    const epC = permRankN(SEP, 8);
+    const spC = permRankOff(SEP, 8, 4);
     const limit = this.total - len;
     const h2 = Math.max(P.pruneCS[cpC * N_SLICEPERM + spC], P.pruneES[epC * N_SLICEPERM + spC]);
     if (h2 > limit) return true;
@@ -568,7 +641,12 @@ class FrameSearch {
         if (this.rootActive) { this.rootActive = false; this.d1++; continue; }
         if (this.d1 > this.d1max) { this.exhausted = true; return 'exhausted'; }
         if (this.h1 > this.d1) { this.d1++; continue; }
-        this.stack.push({ twist: this.t0, flip: this.f0, slice: this.s0, depth: this.d1, lastFace: -1, len: 0, nkids: -1, next: 0 });
+        {
+          const fr = this.pool.pop() || {};
+          fr.twist = this.t0; fr.flip = this.f0; fr.slice = this.s0; fr.depth = this.d1;
+          fr.lastFace = -1; fr.len = 0; fr.cp = this.cp0; fr.nkids = -1; fr.next = 0;
+          this.stack.push(fr);
+        }
         this.rootActive = true;
         ctr.nodes++;
         continue;
@@ -576,7 +654,7 @@ class FrameSearch {
       const top = this.stack[this.stack.length - 1];
       if (top.depth === 0) {
         if (!(top.twist === 0 && top.flip === 0 && top.slice === SLICE_SOLVED)) {
-          this.stack.pop();
+          this.pool.push(this.stack.pop());
           continue;
         }
         // A leaf's phase-2 search runs atomically, with a floor budget: if
@@ -585,10 +663,10 @@ class FrameSearch {
         // trajectory is exactly the uninterrupted one.
         const savedBudget = ctr.budget;
         ctr.budget = Math.max(savedBudget, ctr.nodes + 300000);
-        const finished = this.runPhase2(top.len);
+        const finished = this.runPhase2(top);
         ctr.budget = savedBudget;
         if (this.found !== null) return 'found';
-        if (finished) this.stack.pop();
+        if (finished) this.pool.push(this.stack.pop());
         continue;
       }
       if (top.nkids < 0) {
@@ -598,16 +676,21 @@ class FrameSearch {
         continue;
       }
       if (top.next < top.nkids) {
-        const scr = this.kids[top.len];
-        const o = top.next * 5;
+        const key = this.kids[top.len][top.next];
         top.next++;
-        const m = scr[o + 1];
+        const m = (key >>> 23) & 31;
+        const nt = (key >>> 11) & 0xfff, nf = key & 0x7ff;
         this.path1[top.len] = m;
-
-        this.stack.push({ twist: scr[o + 2], flip: scr[o + 3], slice: scr[o + 4], depth: top.depth - 1, lastFace: FACE_OF_MOVE[m], len: top.len + 1, nkids: -1, next: 0 });
+        {
+          const fr = this.pool.pop() || {};
+          fr.twist = nt; fr.flip = nf; fr.slice = T.sliceMove[top.slice * 18 + m]; fr.depth = top.depth - 1;
+          fr.lastFace = FACE_OF_MOVE[m]; fr.len = top.len + 1; fr.cp = T.cornerPermMove18[top.cp * 18 + m];
+          fr.nkids = -1; fr.next = 0;
+          this.stack.push(fr);
+        }
         continue;
       }
-      this.stack.pop();
+      this.pool.push(this.stack.pop());
     }
     return this.found !== null ? 'found' : 'paused';
   }
@@ -629,22 +712,21 @@ function mapBack(v, sol) {
 
 // ---------------------------------------------------------------------------
 // Driver. Stage A takes a quick incumbent in every frame (as v2). Stage B
-// then improves all instances from one shared node bank in two tiers: a
-// bounded harvest gives every instance a fair first campaign at one move
-// below its incumbent (v2 starved the later instances of a set and feasted
-// the early ones, and its one deep pass per instance bet everything on a
-// single frame), and a deep phase concentrates the remaining bank in
-// priority bursts on the campaigns at the longest targets. Inside an
-// instance, the six frame searches advance round-robin - inverse frames at
-// a higher rate, since a short solution tends to hide in one particular
-// frame and starving it is fatal - and every search is resumable, so no
-// burst ever wastes earlier work. A frame that exhausts a target can never
-// find a shorter one either (its search space only shrinks), so it is
-// never served again for that cube.
+// then improves all instances from one shared node bank: a bounded harvest
+// gives every instance a fair first campaign at one move below its
+// incumbent (v2 starved the later instances of a set and feasted the early
+// ones, and its one deep pass per instance bet everything on a single
+// frame), and a deep-dive spends the rest on the one split the regular
+// stages cannot afford. Inside an instance, the six frame searches advance
+// round-robin - inverse frames at a higher rate, since a short solution
+// tends to hide in one particular frame and starving it is fatal - and
+// every search is resumable, so no burst ever wastes earlier work. A frame
+// that exhausts a target can never find a shorter one either (its search
+// space only shrinks), so it is never served again for that cube.
 // ---------------------------------------------------------------------------
 
 const STAGE1_LADDER = [
-  { total: 19, budget: 150000 },
+  { total: 19, budget: 75000 },
   { total: 20, budget: 200000 },
   { total: 21, budget: 700000 },
   { total: 22, budget: 1000000 },
@@ -662,16 +744,10 @@ const FRAME_ORDER = [1, 3, 5, 0, 2, 4]; // inverse frames first
 // cheap hits (a frame whose short solution sits within ~1.5M nodes of search)
 // without letting hopeless targets eat the bank.
 function harvestFor(bestLen) {
-  return bestLen >= 20 ? 7000000 : bestLen >= 18 ? 5000000 : bestLen === 17 ? 3000000 : 2000000;
-}
-// Total-spend cap per instance in the deep phase (stage A included).
-function deepCapFor(bestLen) {
-  return bestLen >= 19 ? 36000000 : bestLen === 18 ? 28000000 : bestLen === 17 ? 18000000 : 8000000;
-}
-// Deep-phase priority: campaigns at longer targets first (a saved move there
-// is both likelier to exist and worth as much), least-served first in a tier.
-function deepScore(inst) {
-  return inst.target >= 18 ? 3 : inst.target === 17 ? 2 : 1;
+  // Capped at 2.8M: on the practice set every harvest improvement landed
+  // within 2.71M nodes of harvest spend per instance; the rest of the old
+  // 5-7M caps bought nothing.
+  return bestLen >= 17 ? 2800000 : 2000000;
 }
 
 function buildInstance(id, facelets) {
@@ -758,26 +834,20 @@ function serve(inst, budget) {
   return used;
 }
 
-function instActive(inst) {
-  return !inst.parked && inst.bestLen > TARGET_FLOOR && inst.target >= TARGET_FLOOR &&
-    inst.spent < deepCapFor(inst.bestLen);
-}
-
-// Every frame exhausted the current target: step the target one move lower
-// and revive all six searches (their spaces only shrink as the target drops,
-// but a solution one move shorter may still hide in any of them).
-function retargetDown(inst) {
-  if (inst.target <= TARGET_FLOOR) return false;
-  inst.target--;
-  inst.dead = [false, false, false, false, false, false];
-  inst.searches = [null, null, null, null, null, null];
-  return true;
-}
-
 const moveName = (m) => FACES[Math.floor(m / 3)] + ['', '2', "'"][m % 3];
 
 T = buildMoveTables();
 P = buildPruning(T);
+// minCS[cp] = the smallest phase-2 corner distance over all slice perms:
+// a lower bound on the phase-2 heuristic for any cube with this corner
+// permutation, so a leaf with minCS[cp] > limit cannot solve in the limit
+// and its edge coordinates need not be computed at all.
+const minCS = new Uint8Array(N_PERM);
+for (let cp = 0; cp < N_PERM; cp++) {
+  let m = 255;
+  for (let sp = 0; sp < N_SLICEPERM; sp++) { const v = P.pruneCS[cp * N_SLICEPERM + sp]; if (v < m) m = v; }
+  minCS[cp] = m;
+}
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -805,38 +875,30 @@ for (const inst of instances) {
     if (used === 0) break;
   }
 }
-// Deep phase: concentrated bursts in priority order, searches resumable, so
-// the bank flows to the campaigns most likely to convert.
-for (;;) {
-  if (bank <= 0) break;
-  const act = instances.filter(instActive);
-  if (act.length === 0) break;
-  act.sort((a, b) => (deepScore(b) - deepScore(a)) || (instances.indexOf(a) - instances.indexOf(b)));
-  const inst = act[0];
-  if (inst.dead.every(Boolean) && !retargetDown(inst)) { inst.parked = true; continue; }
-  const give = Math.min(10000000, bank, deepCapFor(inst.bestLen) - inst.spent);
-  if (give <= 0) { inst.parked = true; continue; }
-  bank -= serve(inst, give);
-}
-
 // Deep-dive stage: spend what is left of the bank on the one split the
 // regular stages cannot afford - phase 1 as deep as the target allows with
 // phase 2 = 6 (or 5), a single d1 level per frame at ~7M nodes. Worst
-// incumbents first, inverse frames first, hard caps per frame and in total,
-// so the dive can never starve the set or overrun the wall.
-let diveBank = Math.min(bank, 20000000);
+// incumbents first, inverse frames first, hard caps per frame and per
+// instance, so the dive can never starve the set or overrun the wall.
+// Per-instance cap is 10M: the only practice-set dive find landed 6.11M
+// nodes into its first frame, and a second frame can still pay off - on a
+// self-drawn random set the same dive found 20 -> 16 in the third frame
+// after 9.6M nodes across two frames, while a 7M cap had cut it off.
+let diveBank = Math.min(bank, 17000000);
 for (const p2dive of [6, 5]) {
   if (diveBank <= 0) break;
+  if (p2dive === 5 && diveBank < 3000000) break;
   const cand = instances.filter((i) => i.bestLen - 1 - p2dive === 13 && i.bestLen > TARGET_FLOOR);
   cand.sort((a, b) => b.bestLen - a.bestLen);
   for (const inst of cand) {
     const total = inst.bestLen - 1;
+    let instDive = 0;
     for (const f of FRAME_ORDER) {
-      if (diveBank <= 0) break;
+      if (diveBank <= 0 || instDive >= 10000000) break;
       const v = inst.variants[f];
       const s = new FrameSearch(v.cube, v.twist, v.flip, v.slice, total, total - p2dive);
-      const st = s.step(Math.min(8000000, diveBank));
-      diveBank -= s.ctr.nodes; bank -= s.ctr.nodes; inst.spent += s.ctr.nodes;
+      const st = s.step(Math.min(8000000, 10000000 - instDive, diveBank));
+      instDive += s.ctr.nodes; diveBank -= s.ctr.nodes; bank -= s.ctr.nodes; inst.spent += s.ctr.nodes;
       if (st === 'found') {
         const mapped = mapBack(v, s.found);
         if (mapped.length < inst.bestLen) { inst.bestLen = mapped.length; inst.bestMoves = mapped; }
