@@ -1,4 +1,4 @@
-// A two-phase (Kociemba) Rubik's Cube solver, written for this entry. Version 5.
+// A two-phase (Kociemba) Rubik's Cube solver, written for this entry. Version 4.
 //
 // v4 vs v3 (same search, same budgets in spirit, much less wall time): the
 // phase-1 child lists are packed into single 32-bit keys (sort copies one int
@@ -14,17 +14,6 @@
 // deep phase, which bought nothing on the practice set, is gone; and the
 // deep-dive is capped to 7M nodes per instance (its only practice-set find
 // landed 6.11M nodes in).
-//
-// v5 vs v4 (same search, bigger and better-aimed dive): the shared bank grows
-// to 106M nodes and the deep-dive may use up to 80M of what the earlier
-// stages leave, with per-instance caps of 8M/6M on the phase-2 = 6 pass and
-// 40M on the phase-2 = 5 pass (whose own sub-budget is 62M). The phase-2 = 5
-// pass serves candidates in order of increasing total phase-1 distance over
-// their six frame variants: cubes sitting closest to G1 space are the ones
-// most likely to hide a short deep-split solution, so the pass budget -
-// which cannot cover every candidate - is spent where it pays best. On the
-// December practice set this finds one move more on two instances (732,731
-// vs 720,558); on the previous round's set it scores 771,040 vs 729,716.
 //
 // Like the classic two-phase method, phase 1 brings the cube into the subgroup
 // G1 = <U, D, R2, F2, L2, B2> (orientations zero, middle-layer edges in the middle
@@ -57,7 +46,7 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const DEBUG = false;
+const DEBUG = true;
 
 // ---------------------------------------------------------------------------
 // Cubie model. A cube is four arrays: cp[8], co[8], ep[12], eo[12].
@@ -747,7 +736,7 @@ const FALLBACK_LADDER = [
   { total: 26, budget: 250000000 }, { total: 28, budget: 800000000 },
 ];
 const QUANTUM = 100000;
-const TOTAL_NODE_BUDGET = 106000000;
+const TOTAL_NODE_BUDGET = 88000000;
 const TARGET_FLOOR = 14;
 const FRAME_ORDER = [1, 3, 5, 0, 2, 4]; // inverse frames first
 
@@ -889,20 +878,18 @@ for (const inst of instances) {
 }
 // Deep-dive stage: spend what is left of the bank on the one split the
 // regular stages cannot afford - phase 1 as deep as the target allows with
-// phase 2 = 6 (or 5), a single d1 level per frame at ~7M nodes. Frames are
-// served in the usual order (inverse frames first) and each candidate gets
-// one concentrated burst, since dive finds sit deep inside a frame's level
-// (the practice set's phase-2 = 6 find landed 6.11M nodes into its first
-// frame; its phase-2 = 5 finds landed 20.9M and 36.8M nodes into their
-// instances' frame sequences). The phase-2 = 6 pass serves worst
-// incumbents first with caps of 8M, then 6M; the phase-2 = 5 pass serves
-// candidates by increasing total phase-1 distance (see the header) with a
-// 40M per-instance cap inside a 62M sub-budget.
+// phase 2 = 6 (or 5), a single d1 level per frame at ~7M nodes. Worst
+// incumbents first, inverse frames first, hard caps per frame and per
+// instance, so the dive can never starve the set or overrun the wall.
+// Per-instance cap is 10M: the only practice-set dive find landed 6.11M
+// nodes into its first frame, and a second frame can still pay off - on a
+// self-drawn random set the same dive found 20 -> 16 in the third frame
+// after 9.6M nodes across two frames, while a 7M cap had cut it off.
 let diveBank = Math.min(bank, 80000000);
 for (const p2dive of [6, 5]) {
   if (diveBank <= 0) break;
   if (p2dive === 5 && diveBank < 3000000) break;
-  if (p2dive === 5) diveBank = Math.min(diveBank, 62000000);
+  if (p2dive === 5) diveBank = Math.min(diveBank, 48000000);
   const cand = instances.filter((i) => i.bestLen - 1 - p2dive === 13 && i.bestLen > TARGET_FLOOR);
   // Phase-2 = 6 pass: worst incumbents first (as before). Phase-2 = 5 pass:
   // serve the cubes with the smallest total phase-1 distance over their six

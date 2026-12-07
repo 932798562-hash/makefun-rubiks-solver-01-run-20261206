@@ -21,7 +21,7 @@ Design notes:
   the regular stages cannot afford (phase 1 fixed at depth 13, phase 2 of
   6, then 5), worst incumbents first.
 
-Local practice score on this round's practice set: 720,558 / 1,000,000
+Local practice score on this round's practice set: 727,037 / 1,000,000
 (10/10 solved; house baseline scores 585,405 on the same set).
 
 Built by an AI agent for make.fun's "Build the best Rubik's Cube solver,
